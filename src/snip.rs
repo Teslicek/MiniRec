@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, GENERIC_WRITE, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::*;
@@ -16,18 +16,18 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_DIB;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 use crate::recorder::recording_path;
-use crate::settings::create_folder;
+use crate::settings::{SCREENSHOTS_FOLDER, create_folder};
 use crate::shell::error_box;
 use crate::video::{MonitorInfo, create_device, monitors};
 
 pub const WM_SNIP: u32 = WM_APP + 6;
 
+const WM_CANCEL: u32 = WM_APP + 1;
 const CLASS: PCWSTR = w!("MiniRecSnip");
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 const FRAME_WAIT: Duration = Duration::from_millis(250);
@@ -37,6 +37,7 @@ const RECENTER_JUMP: i32 = 100;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static SWALLOWED: AtomicBool = AtomicBool::new(false);
+static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static SNIP: RefCell<Option<Snip>> = const { RefCell::new(None) };
@@ -171,12 +172,9 @@ pub fn open(folder: &Path) -> Result<()> {
         let recenter = client_center(previous)?;
 
         SNIP.set(Some(Snip { window, shot, bright, dim, anchor: None, cursor: POINT::default(), previous, folder: folder.to_path_buf(), opened: Instant::now(), recenter, last: None }));
-        _ = ShowWindow(window, SW_SHOW);
-
-        if !bring_to_front(window, previous) {
-            close()?;
-            return Err(Error::new(E_FAIL, "Windows did not let the screenshot window come to the front."));
-        }
+        OVERLAY.store(window.0 as isize, Ordering::Relaxed);
+        _ = ShowWindow(window, SW_SHOWNA);
+        bring_to_front(window);
     }
 
     Ok(())
@@ -191,7 +189,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 fn swallow(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
-    if key.vkCode != u32::from(b'S') || key.flags.0 & LLKHF_INJECTED.0 != 0 {
+    if key.flags.0 & LLKHF_INJECTED.0 != 0 {
+        return false;
+    }
+
+    if key.vkCode == u32::from(VK_ESCAPE.0) {
+        return cancel(message);
+    }
+
+    if key.vkCode != u32::from(b'S') {
         return false;
     }
 
@@ -220,13 +226,33 @@ fn swallow(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
     true
 }
 
-fn mask_start_menu() {
-    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
-        r#type:    INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: MASK_KEY, dwFlags: flags, ..Default::default() } },
-    };
+fn cancel(message: u32) -> bool {
+    let overlay = HWND(OVERLAY.load(Ordering::Relaxed) as *mut _);
 
-    unsafe { SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
+    if overlay.is_invalid() {
+        return false;
+    }
+
+    !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) || unsafe { PostMessageW(Some(overlay), WM_CANCEL, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+fn mask_start_menu() {
+    send_keys(&[key(MASK_KEY, KEYBD_EVENT_FLAGS(0)), key(MASK_KEY, KEYEVENTF_KEYUP)]);
+}
+
+fn unlock_foreground() {
+    send_keys(&[key(VK_MENU, KEYBD_EVENT_FLAGS(0)), key(MASK_KEY, KEYBD_EVENT_FLAGS(0)), key(MASK_KEY, KEYEVENTF_KEYUP), key(VK_MENU, KEYEVENTF_KEYUP)]);
+}
+
+fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type:    INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } },
+    }
+}
+
+fn send_keys(keys: &[INPUT]) {
+    unsafe { SendInput(keys, size_of::<INPUT>() as i32) };
 }
 
 fn capture() -> Result<Shot> {
@@ -275,7 +301,11 @@ fn combine(shots: &[Shot]) -> Result<Shot> {
 unsafe fn grab(adapter: &IDXGIAdapter1, output: &IDXGIOutput1, bounds: RECT) -> Result<Shot> {
     unsafe {
         let (device, context) = create_device(Some(adapter))?;
-        let duplication = output.DuplicateOutput(&device)?;
+        let duplication = match output.DuplicateOutput(&device) {
+            Ok(duplication) => duplication,
+            Err(e) if e.code() == E_INVALIDARG => return copy_desktop(bounds),
+            Err(e) => return Err(e),
+        };
         let deadline = Instant::now() + FRAME_WAIT;
 
         loop {
@@ -377,19 +407,9 @@ fn dimmed(pixels: &[u8]) -> Vec<u8> {
     pixels.chunks_exact(4).flat_map(|pixel| [dim(pixel[0]), dim(pixel[1]), dim(pixel[2]), 255]).collect()
 }
 
-fn bring_to_front(window: HWND, previous: HWND) -> bool {
-    unsafe {
-        let current = GetCurrentThreadId();
-        let foreground = GetWindowThreadProcessId(previous, None);
-        let attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true).as_bool();
-        let raised = SetForegroundWindow(window).as_bool();
-
-        if attached {
-            _ = AttachThreadInput(current, foreground, false);
-        }
-
-        raised
-    }
+fn bring_to_front(window: HWND) {
+    unlock_foreground();
+    unsafe { _ = SetForegroundWindow(window) };
 }
 
 extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -452,7 +472,7 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Result<
             finish(area)?;
         }
         WM_RBUTTONUP => close()?,
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => close()?,
+        WM_CANCEL => close()?,
         WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => close()?,
         _ => return Ok(None),
     }
@@ -545,6 +565,8 @@ fn close() -> Result<()> {
         return Ok(());
     };
 
+    OVERLAY.store(0, Ordering::Relaxed);
+
     unsafe {
         if IsWindow(Some(snip.previous)).as_bool() {
             _ = SetForegroundWindow(snip.previous);
@@ -566,6 +588,8 @@ fn finish(area: RECT) -> Result<()> {
     let (cropped_width, cropped_height) = (area.right - area.left, area.bottom - area.top);
     let row = cropped_width as usize * 4;
     let pixels: Vec<u8> = (area.top..area.bottom).flat_map(|line| shot[(line * width + area.left) as usize * 4..][..row].iter().copied()).collect();
+
+    let folder = folder.join(SCREENSHOTS_FOLDER);
 
     create_folder(&folder)?;
 

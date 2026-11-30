@@ -50,7 +50,7 @@ use draw::{Canvas, to_pixels};
 use edit::{InlineEdit, WM_EDIT_DONE, edit_colors};
 use icon::icon_pixels;
 use recorder::{PreviewSession, Session, Target, WM_PREVIEW_FAILED, WM_SESSION_FAILED, recording_path};
-use settings::{CompressSettings, OUTPUT_HEIGHTS, Settings, bitrate_presets, create_folder, fps_presets};
+use settings::{BUFFERS_FOLDER, CompressSettings, OUTPUT_HEIGHTS, Settings, VIDEOS_FOLDER, bitrate_presets, create_folder, fps_presets};
 use shell::*;
 use sound::Cue;
 use hotkeys::{Action, Bindings, Hotkey, label_of};
@@ -265,22 +265,30 @@ impl App {
     }
 
     fn refresh_latest(&mut self) -> Result<()> {
-        let folder = &self.settings.folder;
-        let latest = match folder.exists() {
-            false => None,
-            true => std::fs::read_dir(folder)
-                .map_err(|e| Error::new(E_FAIL, format!("Cannot read {}: {e}", folder.display())))?
-                .map(|entry| entry.map_err(|e| Error::new(E_FAIL, format!("Cannot read {}: {e}", folder.display()))))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")))
-                .filter(|entry| !entry.file_name().to_string_lossy().contains("(estimate)") && !entry.file_name().to_string_lossy().contains("(compressing)"))
-                .map(|entry| entry.metadata().and_then(|meta| meta.modified()).map(|time| (time, entry.path())).map_err(|e| Error::new(E_FAIL, format!("Cannot read {}: {e}", entry.path().display()))))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .max_by_key(|(time, _)| *time)
-                .map(|(_, path)| path),
-        };
+        let mut videos = Vec::new();
+
+        for folder in [VIDEOS_FOLDER, BUFFERS_FOLDER].map(|name| self.settings.folder.join(name)) {
+            if !folder.exists() {
+                continue;
+            }
+
+            let unreadable = |e: std::io::Error| Error::new(E_FAIL, format!("Cannot read {}: {e}", folder.display()));
+
+            for entry in std::fs::read_dir(&folder).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+
+                if !entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) || name.contains("(estimate)") || name.contains("(compressing)") {
+                    continue;
+                }
+
+                let modified = entry.metadata().and_then(|meta| meta.modified()).map_err(|e| Error::new(E_FAIL, format!("Cannot read {}: {e}", entry.path().display())))?;
+
+                videos.push((modified, entry.path()));
+            }
+        }
+
+        let latest = videos.into_iter().max_by_key(|(time, _)| *time).map(|(_, path)| path);
 
         if latest != self.latest {
             self.latest = latest;
@@ -1044,7 +1052,9 @@ fn toggle(app: &mut App) -> Result<()> {
 }
 
 fn start_recording(app: &mut App) -> Result<()> {
-    create_folder(&app.settings.folder)?;
+    let folder = app.settings.folder.join(VIDEOS_FOLDER);
+
+    create_folder(&folder)?;
     app.recording = Some(Instant::now());
     tray_sync(app)?;
 
@@ -1057,7 +1067,7 @@ fn start_recording(app: &mut App) -> Result<()> {
     let session = app.session.as_ref().ok_or_else(|| Error::new(E_FAIL, "Capture did not start"))?;
 
     sound::play(Cue::RecordStart);
-    session.begin_recording(recording_path(&app.settings.folder, "", "mp4"))?;
+    session.begin_recording(recording_path(&folder, "", "mp4"))?;
     app.update_timer()?;
     tray_sync(app)?;
     app.invalidate()
@@ -1122,9 +1132,11 @@ fn save_clip(app: &mut App) -> Result<()> {
         return Ok(());
     }
 
-    create_folder(&app.settings.folder)?;
+    let folder = app.settings.folder.join(BUFFERS_FOLDER);
 
-    let path = recording_path(&app.settings.folder, "Clip ", "mp4");
+    create_folder(&folder)?;
+
+    let path = recording_path(&folder, "Clip ", "mp4");
     let session = app.session.as_ref().ok_or_else(|| Error::new(E_FAIL, "The replay buffer is not running"))?;
 
     match session.save_clip(app.window, WM_CLIP_SAVED, path)? {
