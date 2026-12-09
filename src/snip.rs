@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, GENERIC_WRITE, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_INVALIDARG, GENERIC_WRITE, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -16,27 +17,32 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
 use crate::recorder::recording_path;
 use crate::settings::{SCREENSHOTS_FOLDER, create_folder};
-use crate::shell::error_box;
+use crate::shell::{error_box, trim_memory};
 use crate::video::{MonitorInfo, create_device, monitors};
 
 pub const WM_SNIP: u32 = WM_APP + 6;
+pub const WM_SNIP_SCREENS: u32 = WM_APP + 7;
+pub const WM_SNIP_WINDOW: u32 = WM_APP + 8;
 
 const WM_CANCEL: u32 = WM_APP + 1;
 const CLASS: PCWSTR = w!("MiniRecSnip");
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+const SHELL_PANEL_CLASS: &str = "Windows.UI.Core.CoreWindow";
+const SHELL_PANEL_PROGRAMS: [&str; 4] = ["StartMenuExperienceHost.exe", "SearchApp.exe", "SearchHost.exe", "ShellExperienceHost.exe"];
 const FRAME_WAIT: Duration = Duration::from_millis(250);
 const MIN_SELECTION: i32 = 4;
 const RECENTER_WINDOW: Duration = Duration::from_millis(1500);
 const RECENTER_JUMP: i32 = 100;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
-static SWALLOWED: AtomicBool = AtomicBool::new(false);
+static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
@@ -142,8 +148,15 @@ pub fn open(folder: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let previous = unsafe { GetForegroundWindow() };
+    let foreground = unsafe { GetForegroundWindow() };
     let shot = capture()?;
+    let previous = match is_shell_panel(foreground)? {
+        true => {
+            send_keys(&[key(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)), key(VK_ESCAPE, KEYEVENTF_KEYUP)]);
+            HWND::default()
+        }
+        false => foreground,
+    };
     let bright = Layer::filled(shot.width, shot.height, &shot.pixels)?;
     let dim = Layer::filled(shot.width, shot.height, &dimmed(&shot.pixels))?;
 
@@ -180,6 +193,48 @@ pub fn open(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn save_screens(folder: &Path) -> Result<()> {
+    if SNIP.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+
+    let shot = capture()?;
+
+    let area = RECT { left: 0, top: 0, right: shot.width, bottom: shot.height };
+
+    save(shot, area, folder)
+}
+
+pub fn save_window(folder: &Path) -> Result<()> {
+    if SNIP.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+
+    let window = unsafe { GetForegroundWindow() };
+
+    if window.is_invalid() {
+        return Err(Error::new(E_FAIL, "No window is active"));
+    }
+
+    let mut bounds = RECT::default();
+
+    unsafe { DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &mut bounds as *mut RECT as *mut _, size_of::<RECT>() as u32)? };
+
+    let shot = capture()?;
+    let area = RECT {
+        left:   (bounds.left - shot.left).clamp(0, shot.width),
+        top:    (bounds.top - shot.top).clamp(0, shot.height),
+        right:  (bounds.right - shot.left).clamp(0, shot.width),
+        bottom: (bounds.bottom - shot.top).clamp(0, shot.height),
+    };
+
+    if area.left >= area.right || area.top >= area.bottom {
+        return Err(Error::new(E_FAIL, "The active window is not visible on any screen"));
+    }
+
+    save(shot, area, folder)
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && swallow(wparam.0 as u32, unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) }) {
         return LRESULT(1);
@@ -197,33 +252,43 @@ fn swallow(message: u32, key: &KBDLLHOOKSTRUCT) -> bool {
         return cancel(message);
     }
 
-    if key.vkCode != u32::from(b'S') {
-        return false;
-    }
-
     if !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-        return SWALLOWED.swap(false, Ordering::Relaxed);
+        return SWALLOWED.compare_exchange(key.vkCode, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     }
 
-    if SWALLOWED.load(Ordering::Relaxed) {
+    if SWALLOWED.load(Ordering::Relaxed) == key.vkCode {
         return true;
     }
 
-    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
-
-    if !(down(VK_LWIN) || down(VK_RWIN)) || !down(VK_SHIFT) || down(VK_CONTROL) || down(VK_MENU) {
+    let Some(screenshot) = screenshot_message(key.vkCode) else {
         return false;
-    }
+    };
 
     let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
 
-    if unsafe { PostMessageW(Some(target), WM_SNIP, WPARAM(0), LPARAM(0)) }.is_err() {
+    if unsafe { PostMessageW(Some(target), screenshot, WPARAM(0), LPARAM(0)) }.is_err() {
         return false;
     }
 
-    SWALLOWED.store(true, Ordering::Relaxed);
+    SWALLOWED.store(key.vkCode, Ordering::Relaxed);
     mask_start_menu();
     true
+}
+
+fn screenshot_message(key: u32) -> Option<u32> {
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
+
+    if key == u32::from(b'S') {
+        return ((down(VK_LWIN) || down(VK_RWIN)) && down(VK_SHIFT) && !down(VK_CONTROL) && !down(VK_MENU)).then_some(WM_SNIP);
+    }
+
+    let high_contrast = down(VK_LMENU) && down(VK_LSHIFT);
+
+    if key != u32::from(VK_SNAPSHOT.0) || high_contrast {
+        return None;
+    }
+
+    Some(if down(VK_MENU) { WM_SNIP_WINDOW } else { WM_SNIP_SCREENS })
 }
 
 fn cancel(message: u32) -> bool {
@@ -234,6 +299,45 @@ fn cancel(message: u32) -> bool {
     }
 
     !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) || unsafe { PostMessageW(Some(overlay), WM_CANCEL, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+fn is_shell_panel(window: HWND) -> Result<bool> {
+    if window.is_invalid() {
+        return Ok(false);
+    }
+
+    let mut name = [0u16; 64];
+    let length = unsafe { GetClassNameW(window, &mut name) };
+
+    if length == 0 {
+        return Err(Error::from_win32());
+    }
+
+    if String::from_utf16_lossy(&name[..length as usize]) == SHELL_PANEL_CLASS {
+        return Ok(true);
+    }
+
+    let program = program_of(window)?;
+
+    Ok(SHELL_PANEL_PROGRAMS.iter().any(|known| program.eq_ignore_ascii_case(known)))
+}
+
+fn program_of(window: HWND) -> Result<String> {
+    let mut id = 0u32;
+
+    unsafe { GetWindowThreadProcessId(window, Some(&mut id)) };
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id)? };
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    let queried = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length) };
+
+    unsafe { CloseHandle(process)? };
+    queried?;
+
+    let path = PathBuf::from(String::from_utf16_lossy(&path[..length as usize]));
+
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or_else(|| Error::new(E_FAIL, format!("{} has no file name", path.display())))
 }
 
 fn mask_start_menu() {
@@ -567,36 +671,46 @@ fn close() -> Result<()> {
 
     OVERLAY.store(0, Ordering::Relaxed);
 
-    unsafe {
+    let destroyed = unsafe {
         if IsWindow(Some(snip.previous)).as_bool() {
             _ = SetForegroundWindow(snip.previous);
         }
 
         DestroyWindow(snip.window)
-    }
+    };
+
+    drop(snip);
+    destroyed.and_then(|()| trim_memory())
 }
 
 fn finish(area: RECT) -> Result<()> {
-    let (shot, folder, width, height) = with(|snip| Ok((std::mem::take(&mut snip.shot.pixels), snip.folder.clone(), snip.shot.width, snip.shot.height)))?;
+    let (shot, folder) = with(|snip| Ok((Shot { pixels: std::mem::take(&mut snip.shot.pixels), ..snip.shot }, snip.folder.clone())))?;
 
     close()?;
 
     let area = match area.right - area.left >= MIN_SELECTION && area.bottom - area.top >= MIN_SELECTION {
         true => area,
-        false => RECT { left: 0, top: 0, right: width, bottom: height },
+        false => RECT { left: 0, top: 0, right: shot.width, bottom: shot.height },
     };
-    let (cropped_width, cropped_height) = (area.right - area.left, area.bottom - area.top);
-    let row = cropped_width as usize * 4;
-    let pixels: Vec<u8> = (area.top..area.bottom).flat_map(|line| shot[(line * width + area.left) as usize * 4..][..row].iter().copied()).collect();
 
+    save(shot, area, &folder)
+}
+
+fn save(shot: Shot, area: RECT, folder: &Path) -> Result<()> {
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    let row = width as usize * 4;
+    let pixels: Vec<u8> = (area.top..area.bottom).flat_map(|line| shot.pixels[(line * shot.width + area.left) as usize * 4..][..row].iter().copied()).collect();
     let folder = folder.join(SCREENSHOTS_FOLDER);
 
+    drop(shot);
     create_folder(&folder)?;
 
     let path = recording_path(&folder, "Screenshot ", "png");
 
-    save_png(&path, cropped_width as u32, cropped_height as u32, &pixels)?;
-    copy_to_clipboard(cropped_width, cropped_height, &pixels, &fs::read(&path).map_err(|e| Error::new(E_FAIL, format!("Cannot read {}: {e}", path.display())))?)
+    save_png(&path, width as u32, height as u32, &pixels)?;
+    copy_to_clipboard(width, height, &pixels, &fs::read(&path).map_err(|e| Error::new(E_FAIL, format!("Cannot read {}: {e}", path.display())))?)?;
+    drop(pixels);
+    trim_memory()
 }
 
 fn save_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()> {

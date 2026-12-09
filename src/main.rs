@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod av1;
 mod compress;
 mod cursor;
 mod devices;
@@ -38,7 +39,7 @@ use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::*;
@@ -446,6 +447,7 @@ fn with_media(body: impl FnOnce() -> Result<()>) -> Result<()> {
         let _mta = CoIncrementMTAUsage()?;
 
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        av1::register()?;
 
         let result = body();
 
@@ -755,7 +757,9 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Result<
             }
         })?,
         WM_SHOW_APP => show_window(window)?,
-        snip::WM_SNIP => take_screenshot()?,
+        snip::WM_SNIP => take_screenshot(snip::open)?,
+        snip::WM_SNIP_SCREENS => take_screenshot(snip::save_screens)?,
+        snip::WM_SNIP_WINDOW => take_screenshot(snip::save_window)?,
         WM_ENDSESSION if wparam.0 != 0 => exit(window)?,
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         m if m == TASKBAR_CREATED.get() => with_app(|app| match app.tray_shown {
@@ -1194,12 +1198,12 @@ fn run_action(window: HWND, action: Action) -> Result<()> {
         Action::Show => show_window(window),
         Action::Trim => trim::open(&with_app(|app| Ok(app.settings.folder.clone()))?),
         Action::Compress => open_compressor(),
-        Action::Screenshot => take_screenshot(),
+        Action::Screenshot => take_screenshot(snip::open),
     }
 }
 
-fn take_screenshot() -> Result<()> {
-    snip::open(&with_app(|app| Ok(app.settings.folder.clone()))?)
+fn take_screenshot(take: fn(&Path) -> Result<()>) -> Result<()> {
+    take(&with_app(|app| Ok(app.settings.folder.clone()))?)
 }
 
 fn open_keybinds() -> Result<()> {
@@ -1303,10 +1307,6 @@ fn hide_window(window: HWND) -> Result<()> {
             false => tray_sync(app),
         }
     })
-}
-
-fn trim_memory() -> Result<()> {
-    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) }
 }
 
 fn exit(window: HWND) -> Result<()> {

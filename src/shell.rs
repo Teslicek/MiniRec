@@ -5,6 +5,7 @@ use windows::Win32::Foundation::{E_FAIL, ERROR_CANCELLED, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
@@ -87,6 +88,10 @@ pub fn shell_open(file: impl windows::core::Param<PCWSTR>, args: impl windows::c
 
 pub fn reveal(path: &Path) -> Result<()> {
     shell_open(w!("explorer.exe"), &HSTRING::from(format!("/select,\"{}\"", path.display())))
+}
+
+pub fn trim_memory() -> Result<()> {
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) }
 }
 
 pub fn low_word(value: isize) -> u32 {

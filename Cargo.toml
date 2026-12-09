@@ -1,6 +1,6 @@
 [package]
 name = "minirec"
-version = "0.5.10"
+version = "0.5.11"
 edition = "2024"
 
 [dependencies.windows]
@@ -51,6 +51,11 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dependencies.rav1d]
+version = "1.1.0"
+default-features = false
+features = ["bitdepth_8", "bitdepth_16"]
 
 [dependencies.windows-core]
 version = "0.61"

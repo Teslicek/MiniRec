@@ -145,7 +145,7 @@ pub fn decode_event(wparam: WPARAM, lparam: LPARAM) -> PlayerEvent {
         MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => PlayerEvent::Loaded,
         MF_MEDIA_ENGINE_EVENT_PLAYING => PlayerEvent::Playing,
         MF_MEDIA_ENGINE_EVENT_PAUSE | MF_MEDIA_ENGINE_EVENT_ENDED => PlayerEvent::Stopped,
-        MF_MEDIA_ENGINE_EVENT_ERROR => PlayerEvent::Failed(Error::new(windows::core::HRESULT(lparam.0 as i32), "This video cannot be played. Only MP4/MOV files with H.264 or HEVC video are supported.")),
+        MF_MEDIA_ENGINE_EVENT_ERROR => PlayerEvent::Failed(Error::new(windows::core::HRESULT(lparam.0 as i32), "This video cannot be played. Only MP4/MOV files with H.264 or AV1 video are supported.")),
         _ => PlayerEvent::Other,
     }
 }

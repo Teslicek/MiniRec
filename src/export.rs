@@ -276,11 +276,11 @@ impl Task<'_> {
             let native = reader.GetNativeMediaType(streams.video, 0)?;
             let source_subtype = native.GetGUID(&MF_MT_SUBTYPE)?;
 
-            if source_subtype != MFVideoFormat_H264 {
-                return Err(Error::new(E_FAIL, "Only H.264 videos can be re-encoded, because Windows 10 has no built-in decoder for other codecs. Use Lossless for this file."));
+            if source_subtype != MFVideoFormat_H264 && source_subtype != MFVideoFormat_AV1 {
+                return Err(Error::new(E_FAIL, "Only H.264 and AV1 videos can be re-encoded. Use Lossless for this file."));
             }
 
-            let subtype = codec.map_or(source_subtype, |codec| codec);
+            let subtype = codec.unwrap_or(MFVideoFormat_H264);
 
             if self.segments.is_empty() {
                 self.segments = vec![(0, duration(&reader)?)];
