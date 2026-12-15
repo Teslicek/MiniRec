@@ -288,27 +288,33 @@ impl VideoCapture {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
 
-                match active.AcquireNextFrame(0, &mut info, &mut resource) {
+                let acquired = match active.AcquireNextFrame(0, &mut info, &mut resource) {
                     Ok(()) => {
-                        let texture: ID3D11Texture2D = resource.ok_or_else(|| Error::new(E_FAIL, "AcquireNextFrame returned no resource"))?.cast()?;
+                        let copied = (|| -> Result<()> {
+                            let texture: ID3D11Texture2D = resource.ok_or_else(|| Error::new(E_FAIL, "AcquireNextFrame returned no resource"))?.cast()?;
 
-                        self.multithread.Enter();
-                        self.context.CopyResource(&self.latest, &texture);
-                        self.multithread.Leave();
+                            self.multithread.Enter();
+                            self.context.CopyResource(&self.latest, &texture);
+                            self.multithread.Leave();
 
-                        if let Some(cursor) = cursor {
-                            cursor.update(&self.device, active, &info)?;
-                        }
+                            match cursor {
+                                Some(cursor) => cursor.update(&self.device, active, &info),
+                                None => Ok(()),
+                            }
+                        })();
 
-                        active.ReleaseFrame()?;
-                        Ok(true)
+                        copied.and(active.ReleaseFrame()).map(|()| true)
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
+                    Err(e) => Err(e),
+                };
+
+                match acquired {
                     Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                         *duplication = None;
                         Ok(false)
                     }
-                    Err(e) => Err(e),
+                    other => other,
                 }
             },
             Backend::Program { window, capture, content, scaler } => unsafe {
