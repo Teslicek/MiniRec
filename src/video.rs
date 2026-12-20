@@ -84,13 +84,13 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
             let mut display = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
 
             if !unsafe { EnumDisplayDevicesW(&HSTRING::from(&device), 0, &mut display, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() {
-                return Err(Error::new(E_FAIL, format!("Cannot identify the monitor on {device}")));
+                continue;
             }
 
             let id = String::from_utf16_lossy(&display.DeviceID).trim_end_matches('\0').to_string();
 
             if id.is_empty() {
-                return Err(Error::new(E_FAIL, format!("The monitor on {device} has no device ID")));
+                continue;
             }
 
             list.push(MonitorInfo {
