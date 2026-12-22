@@ -27,7 +27,13 @@ Get `MiniRec.exe` from the [releases page](../../releases). Settings are saved i
 
 ## Mac
 
-A native Mac version with the same windows and features is in [mac](mac). It needs macOS 15.2 or later and builds with one command, see [its README](mac/README.md).
+A native Mac version with the same windows and features, for macOS 15.2 or later.
+
+1. Get `MiniRec-mac.zip` from the [releases page](../../releases), unzip it and move MiniRec to Applications.
+2. Open it. macOS blocks it the first time, because it is not signed with a paid Apple developer account. Go to System Settings > Privacy & Security, click Open Anyway and open it again.
+3. Allow Screen & System Audio Recording when macOS asks, then restart MiniRec.
+
+The code is in [mac](mac). [Its README](mac/README.md) has how to build it and what differs from Windows.
 
 ## Building
 

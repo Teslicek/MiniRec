@@ -2,7 +2,7 @@
 
 The same app as the Windows version, written in Swift with only what macOS ships. It shares nothing with the Rust code except the version number in `Cargo.toml`.
 
-Needs macOS 15.2 or later.
+Needs macOS 15.2 or later. To use it without building, see [Mac in the main README](../README.md#mac).
 
 ## Build
 
