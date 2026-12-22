@@ -25,6 +25,10 @@ A small, portable screen recorder for Windows, written in Rust. One exe of about
 
 Get `MiniRec.exe` from the [releases page](../../releases). Settings are saved in `MiniRec.ini` next to the exe.
 
+## Mac
+
+A native Mac version with the same windows and features is in [mac](mac). It needs macOS 15.2 or later and builds with one command, see [its README](mac/README.md).
+
 ## Building
 
 Needs the Rust MSVC toolchain and the Windows 10/11 SDK (for `fxc.exe`, which compiles the cursor shader).
